@@ -2,7 +2,7 @@
 
 Official implementation of **VQA-guided Self-reasoning Prompt Refinement (VSPR)**.
 
-> Chang-Hsian Ma, Huang-Chia Shih. *Self-Reasoning Prompt Refinement for Text-to-Image Generation Using Visual Question Answering Feedback.* Submitted to Knowledge-Based Systems.
+> Chang-Hsian Ma, Huang-Chia Shih. *Self-Reasoning Prompt Refinement for Text-to-Image Generation Using Visual Question Answering Feedback.* Submitted to Information Processing & Management.
 
 VSPR is a **training-free** automated prompt-engineering method. A multimodal LLM answers a
 fixed set of diagnostic VQA questions about every generated image, an LLM reasons over that
@@ -32,7 +32,7 @@ return the round with the highest s_i (ties -> the earlier round)
 | φ_que / φ_ans | fixed questions per image: object counts, separate objects, picture-of-object, depth order or occlusion, "Does this image show '*D*'?", one-sentence description; the answers are diagnosed into failure types (missing object, reversed order, fused, …) | `qwen2.5vl:7b` (needs token log-probabilities) |
 | φ_rea | reads *D*, the current prompt and the diagnosis of the *B* images, and writes the refined prompt (≤ 60 words) following the "v5" rules: a prompt template, a failure → fix table and six verified examples | `llama3.1:8b` or `deepseek-r1:14b` |
 | φ_sco | *s* = *a*·DMS + (1−*a*)·OPS, averaged over the *B* images; *a* = 0.5 | — |
-| *G* | SDXL 1.0 base + refiner, or Stable Cascade (via ComfyUI); fixed negative "text, watermark" | — |
+| *G* | SDXL 1.0 base + refiner, Stable Cascade, or FLUX 3 Image Klein (via ComfyUI); fixed negative "text, watermark" (no effect on the distilled FLUX 3 Klein, which runs at cfg 1) | — |
 
 * **DMS** (description match score): p(yes | "Does this image show '*D*'?"), read from the
   first answer token's log-probabilities.
@@ -44,7 +44,7 @@ On 360 human-rated images, DMS predicts "matches the description" (AUC 0.88) and
 description of the questions, the v5 rules and the scores is in [docs/method.md](docs/method.md)
 and [docs/scoring.md](docs/scoring.md).
 
-**w/o VQA ablation** (`vspr.use_vqa=false`): no image is inspected; φ_rea sees only *D* and
+**Optional w/o VQA variant** (`vspr.use_vqa=false`; not reported in the paper): no image is inspected; φ_rea sees only *D* and
 the current prompt (the same rules, asked to predict the likely failures), and the output is
 the last round.
 
@@ -76,7 +76,28 @@ ollama pull qwen2.5vl:7b
 `ComfyUI/models/checkpoints/`:
 `sd_xl_base_1.0.safetensors`, `sd_xl_refiner_1.0.safetensors` (SDXL) and
 `stable_cascade_stage_c.safetensors`, `stable_cascade_stage_b.safetensors` (Stable Cascade).
-Start it with `python main.py` (default `http://127.0.0.1:8188`). VSPR needs no custom nodes.
+For FLUX 3 Image Klein (`t2i.backend=flux3klein`; update ComfyUI first) download from
+[black-forest-labs/flux-3-image-klein-comfy](https://huggingface.co/black-forest-labs/flux-3-image-klein-comfy)
+(FLUX Kommunity License; accept it on Hugging Face):
+`diffusion_models/flux3-image-klein-int8-convrot.safetensors` (distilled, 16 steps, cfg 1) →
+`ComfyUI/models/diffusion_models/`, `text_encoders/qwen3vl_4b_int8_convrot.safetensors` →
+`ComfyUI/models/text_encoders/`, `vae/flux2-vae.safetensors` → `ComfyUI/models/vae/`.
+`flux3klein_base` uses the undistilled `flux3-image-klein-base-int8-convrot.safetensors` instead
+(50 steps, cfg 3.5). The workflows follow ComfyUI's FLUX 3 Klein templates without their
+optional Qwen3.5 prompt upsampler, so the model receives the prompt unchanged.
+For MiniMax-H3-Image (`t2i.backend=h3image`; MiniMax-H3-Image Community License; ComfyUI with
+MiniMax-H3-Image support and the [ComfyUI-GGUF](https://github.com/city96/ComfyUI-GGUF) custom node):
+`MiniMax-H3-Image-AD-Q6_K.gguf` from [AtomicChat/MiniMax-H3-Image-GGUF](https://huggingface.co/AtomicChat/MiniMax-H3-Image-GGUF)
+→ `ComfyUI/models/diffusion_models/`, `text_encoders/qwen3vl_32b_minimax_h3_int8_convrot.safetensors` from
+[Comfy-Org/MiniMax-H3](https://huggingface.co/Comfy-Org/MiniMax-H3) → `ComfyUI/models/text_encoders/`, and
+`vae/minimax_h3_image_vae_fp16.safetensors` from [Comfy-Org/MiniMax-H3-Image](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)
+→ `ComfyUI/models/vae/`. `h3image_int8` uses Comfy-Org's `minimax_h3_image_pruned_int8_convrot.safetensors`
+with core nodes only. The workflows follow ComfyUI's MiniMax H3 Image template without its prompt expander,
+at 1024×1024 (6 steps, cfg 1, no negative prompt).
+This repository ships no MiniMax weights. The [MiniMax-H3-Image Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image/blob/main/LICENSE)
+excludes the United States, the European Union, the United Kingdom and South Korea from its territory and
+has its own acceptable use policy; check that your use complies before downloading the model.
+Start it with `python main.py` (default `http://127.0.0.1:8188`). VSPR needs no custom nodes (except ComfyUI-GGUF for `h3image`).
 It drives the API workflows in [`workflows/`](workflows) and downloads the images itself.
 
 ## Quick start
@@ -112,10 +133,10 @@ The benchmark is the 3D-spatial subset of T2I-CompBench (1000 descriptions,
 run everything below.
 
 ```bash
+# Main comparison: SDXL and Stable Cascade, VSPR with both reasoners + the 7 baselines
 for T2I in sdxl cascade; do
   for LLM in llama3.1:8b deepseek-r1:14b; do
-    python scripts/run_vspr.py --set t2i.backend=$T2I llm.reasoner=$LLM                     # VSPR, iter 1..M
-    python scripts/run_vspr.py --set t2i.backend=$T2I llm.reasoner=$LLM vspr.use_vqa=false  # w/o VQA
+    python scripts/run_vspr.py --set t2i.backend=$T2I llm.reasoner=$LLM   # VSPR, iter 1..M
   done
   python scripts/run_baselines.py --set t2i.backend=$T2I \
       --methods none gpt4=data/baseline_prompts/gpt4o.json \
@@ -125,12 +146,19 @@ for T2I in sdxl cascade; do
   python scripts/evaluate.py --eval-root outputs/eval/$T2I \
       --unidet-python /path/to/unidet-env/bin/python
 done
+# Transfer across T2I models: FLUX 3 Image Klein and MiniMax-H3-Image, VSPR (Llama) vs. round 1 (P_1 = D)
+for T2I in flux3klein h3image; do
+  python scripts/run_vspr.py --set t2i.backend=$T2I llm.reasoner=llama3.1:8b
+  python scripts/run_baselines.py --set t2i.backend=$T2I --methods none
+  python scripts/evaluate.py --eval-root outputs/eval/$T2I \
+      --unidet-python /path/to/unidet-env/bin/python
+done
 python scripts/make_tables.py --eval-root outputs/eval --out outputs/tables.md
 ```
 
 * `vspr_<llm>` is the best of all *M*+1 rounds by φ_sco (Table 1). `vspr_<llm>_iter<k>` is the
   best of rounds 1..*k*+1 (Table 3), and `iter1` is also the *w/o iterative* ablation (Table 2).
-  For `vspr_<llm>_novqa` (*w/o VQA*) there is no φ_sco: it is the last round, and `iter<k>` is
+  For the optional `vspr_<llm>_novqa` (*w/o VQA*, not in the paper) there is no φ_sco: it is the last round, and `iter<k>` is
   round *k*+1.
 * **The baseline prompts of the paper are included** in `data/baseline_prompts/`
   (`{description: prompt}`, UTF-8), so the images can be regenerated without any API call:
@@ -152,7 +180,7 @@ python scripts/make_tables.py --eval-root outputs/eval --out outputs/tables.md
 |---|---|---|---|
 | CS | CLIP score, max(100·cos, 0) | CLIP ViT-B/16 | ×1 |
 | ITC | BLIP-2 image–text contrastive similarity | `Salesforce/blip2-itm-vit-g` | ×100 |
-| ITM | BLIP-2 image–text matching probability | `Salesforce/blip2-itm-vit-g` | ×1000 |
+| ITM | BLIP-2 image–text matching probability | `Salesforce/blip2-itm-vit-g` | ×100 |
 | VQA | p(yes) − p(no), first answer token, for "Does this figure show ‘*D*’?" | BLIP VQA (VQAv2) | ×100 |
 | Spatial | UniDet 3D spatial score, 0.25·s₁ + 0.25·s₂ + 0.5·s_loc | UniDet + DPT (T2I-CompBench experts) | ×100 |
 | TIFA | TIFA (question answering accuracy; questions: TIFA LLaMA-2 generator + UnifiedQA filter, `scripts/tifa_questions.py`) | BLIP-2 Flan-T5-XL | ×100 |
@@ -217,7 +245,8 @@ Per description (*M* = 3, *B* = 4; a description with two different objects):
 ```
 configs/     default configuration
 data/        T2I-CompBench 3D-spatial descriptions
-workflows/   ComfyUI API workflows (SDXL base+refiner, Stable Cascade C+B)
+workflows/   ComfyUI API workflows (SDXL base+refiner, Stable Cascade C+B, FLUX 3 Image Klein distilled / base,
+             MiniMax-H3-Image GGUF / int8)
 vspr/        pipeline (judge, prompts, functions, pipeline, llm, comfy), baselines/, eval/
 scripts/     run_vspr, run_baselines, evaluate, make_tables, reproduce
 docs/        method.md (questions, v5 rules, scores), scoring.md (validation of phi_sco)
@@ -230,7 +259,7 @@ tests/       mock end-to-end tests and golden files of the prompts:  pytest
 @article{ma2026vspr,
   title   = {Self-Reasoning Prompt Refinement for Text-to-Image Generation Using Visual Question Answering Feedback},
   author  = {Ma, Chang-Hsian and Shih, Huang-Chia},
-  journal = {Knowledge-Based Systems},
+  journal = {Information Processing \& Management},
   note    = {under review},
   year    = {2026}
 }

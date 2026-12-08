@@ -69,7 +69,7 @@ For DeepSeek-R1 the reasoning trace (`<think>`) is stored as `raw_thinking`; *T*
 `explanation` field for both reasoners. The v5 rules were developed and validated with
 `llama3.1:8b` only.
 
-**w/o VQA ablation** (`vspr.use_vqa: false`): `v5_system("novqa")` replaces the input part
+**Optional w/o VQA variant** (`vspr.use_vqa: false`; not reported in the paper): `v5_system("novqa")` replaces the input part
 with `V5_INPUT_NOVQA` ("you get D and P, but no images: predict the failures this kind of
 description usually causes") and adds `V5_RULE_STEPS_P`; the user message ends with
 "(no images: predict the likely failures)". No image is inspected and there is no φ_sco: the

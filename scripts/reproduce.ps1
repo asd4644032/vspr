@@ -8,12 +8,18 @@ param(
 )
 $ErrorActionPreference = "Stop"
 Set-Location (Join-Path $PSScriptRoot "..")
+# main comparison: VSPR with both reasoners + the 7 baselines
 foreach ($T2I in @("sdxl", "cascade")) {
   foreach ($LLM in @("llama3.1:8b", "deepseek-r1:14b")) {
     python scripts/run_vspr.py --set "t2i.backend=$T2I" "llm.reasoner=$LLM"
-    python scripts/run_vspr.py --set "t2i.backend=$T2I" "llm.reasoner=$LLM" "vspr.use_vqa=false"
   }
   python scripts/run_baselines.py --set "t2i.backend=$T2I" --methods none @External
+  python scripts/evaluate.py --eval-root "outputs/eval/$T2I" --unidet-dir $T2ICompBench --unidet-python $UnidetPython
+}
+# transfer across T2I models: VSPR (Llama) vs. round 1 (none)
+foreach ($T2I in @("flux3klein", "h3image")) {
+  python scripts/run_vspr.py --set "t2i.backend=$T2I" "llm.reasoner=llama3.1:8b"
+  python scripts/run_baselines.py --set "t2i.backend=$T2I" --methods none
   python scripts/evaluate.py --eval-root "outputs/eval/$T2I" --unidet-dir $T2ICompBench --unidet-python $UnidetPython
 }
 python scripts/make_tables.py --eval-root outputs/eval --out outputs/tables.md

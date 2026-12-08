@@ -8,7 +8,7 @@ Examples
     # DeepSeek-R1 on Stable Cascade
     python scripts/run_vspr.py --set llm.reasoner=deepseek-r1:14b t2i.backend=cascade
 
-    # "w/o VQA" ablation
+    # optional "w/o VQA" variant (not reported in the paper)
     python scripts/run_vspr.py --set vspr.use_vqa=false
 
     # Only re-export already computed results

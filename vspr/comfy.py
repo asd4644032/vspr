@@ -62,6 +62,56 @@ NODE_MAPS = {
         "cfg": [["3", "cfg"]],
         "save": "9",
     },
+    # FLUX 3 Image Klein (Black Forest Labs, 2026), from ComfyUI's "image_flux3_klein_*_t2i" templates
+    # without the optional Qwen3.5 prompt upsampler: the T2I model must receive P unchanged.
+    # Distilled checkpoint: 16 steps, cfg 1. At cfg 1 ComfyUI skips the unconditional pass, so the
+    # negative prompt has no effect (it is still written, so the request is recorded as for the others).
+    "flux3klein": {
+        "workflow": "workflows/flux3klein.json",
+        "positive": [["4", "text"]],
+        "negative": [["5", "text"]],
+        "seed": [["7", "seed"]],
+        "batch": ["6", "batch_size"],
+        "cfg": [["7", "cfg"]],
+        "save": "9",
+    },
+    # Undistilled base checkpoint: 50 steps, cfg 3.5 (the template's values); the negative prompt is used.
+    "flux3klein_base": {
+        "workflow": "workflows/flux3klein_base.json",
+        "positive": [["4", "text"]],
+        "negative": [["5", "text"]],
+        "seed": [["7", "seed"]],
+        "batch": ["6", "batch_size"],
+        "cfg": [["7", "cfg"]],
+        "save": "9",
+    },
+    # MiniMax-H3-Image (MiniMax, 2026), from ComfyUI's "image_minimax_h3_image_t2i" template without its
+    # prompt expander (Qwen3.5 9B, on by default there): the T2I model must receive P unchanged.
+    # CFG-distilled to 6 steps at cfg 1; the negative is a ConditioningZeroOut that is never read, so the
+    # map has no negative node. MiniMaxH3ImageConditioning makes a batch-1 latent at 1024x1024 (below the
+    # model's ~4-20 MP range, to match the other backends). The DiT only accepts batch size 1, so the workflow
+    # samples B = 4 images with 4 KSamplers (seeds seed, seed+1, seed+2, seed+3; one text encoding) and joins
+    # them with ImageBatch: "batch" is None and the batch size is fixed by the workflow ("fixed_batch").
+    # h3image: DiT as GGUF (AtomicChat AD-Q6_K, needs the ComfyUI-GGUF custom node; fits a 24 GB GPU).
+    # h3image_int8: Comfy-Org int8_convrot DiT with core nodes only.
+    "h3image": {
+        "workflow": "workflows/h3image.json",
+        "positive": [["4", "prompt"]],
+        "seed": [["7", "seed"], ["10", "seed"], ["11", "seed"], ["12", "seed"]],
+        "batch": None,
+        "fixed_batch": 4,
+        "cfg": [["7", "cfg"], ["10", "cfg"], ["11", "cfg"], ["12", "cfg"]],
+        "save": "9",
+    },
+    "h3image_int8": {
+        "workflow": "workflows/h3image_int8.json",
+        "positive": [["4", "prompt"]],
+        "seed": [["7", "seed"], ["10", "seed"], ["11", "seed"], ["12", "seed"]],
+        "batch": None,
+        "fixed_batch": 4,
+        "cfg": [["7", "cfg"], ["10", "cfg"], ["11", "cfg"], ["12", "cfg"]],
+        "save": "9",
+    },
 }
 
 
@@ -135,14 +185,19 @@ class ComfyGenerator:
         if cfg is not None:
             for node, key in self.node_map["cfg"]:
                 wf[node]["inputs"][key] = float(cfg)
-        node, key = self.node_map["batch"]
-        wf[node]["inputs"][key] = self.batch_size
+        if self.node_map.get("batch") is None:  # the workflow samples a fixed number of images
+            if self.batch_size != self.node_map["fixed_batch"]:
+                raise ValueError(f"backend {self.backend!r} always makes {self.node_map['fixed_batch']} images, "
+                                 f"not batch_size={self.batch_size}")
+        else:
+            node, key = self.node_map["batch"]
+            wf[node]["inputs"][key] = self.batch_size
         wf[self.node_map["save"]]["inputs"]["filename_prefix"] = f"vspr/{self.backend}"
         return wf
 
     def generate(self, prompt: str, seed: int, negative: str = DEFAULT_NEGATIVE,
                  cfg: float | None = None) -> list[str]:
-        """``cfg=None`` keeps the workflow's guidance scale (SDXL 8, Cascade stage C 4)."""
+        """``cfg=None`` keeps the workflow's guidance scale (SDXL 8, Cascade stage C 4, FLUX 3 Klein 1 / base 3.5)."""
         cfg = self._cfg(cfg)
         wf = self.build_workflow(prompt, seed, negative, cfg)
         key = _cache_key(self.backend, prompt, seed, self.batch_size, self.workflow, negative, cfg)

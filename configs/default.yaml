@@ -9,7 +9,7 @@ limit: null                    # use only the first N descriptions (debugging)
 
 vspr:
   max_iterations: 3            # M  (M + 1 rounds including the initial image from D)
-  use_vqa: true                # false = "w/o VQA" ablation (no image inspection, output = last round)
+  use_vqa: true                # false = optional "w/o VQA" variant (no image inspection, last round; not in the paper)
   dms_weight: 0.5              # a in phi_sco: s = a * DMS + (1 - a) * OPS
 
 llm:
@@ -24,7 +24,7 @@ llm:
     reasoner: {temperature: 0.6, top_p: 0.95, seed: 42, num_ctx: 8192}
 
 t2i:
-  backend: sdxl                # sdxl | cascade
+  backend: sdxl                # sdxl | cascade | flux3klein (distilled) | flux3klein_base | h3image (GGUF) | h3image_int8
   comfy_url: http://127.0.0.1:8188
   batch_size: 4                # B
   base_seed: 42                # per-description seed = hash(base_seed, D), shared by all rounds/methods

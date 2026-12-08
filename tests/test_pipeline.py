@@ -232,7 +232,7 @@ def test_json_helpers():
     assert t == "reason" and a == '{"a": 1}'
 
 
-@pytest.mark.parametrize("backend", ["sdxl", "cascade"])
+@pytest.mark.parametrize("backend", ["sdxl", "cascade", "flux3klein", "flux3klein_base", "h3image", "h3image_int8"])
 def test_comfy_workflow_patching(tmp_path, backend):
     gen = ComfyGenerator(backend=backend, workflow_path=REPO / "workflows" / f"{backend}.json",
                          cache_dir=tmp_path, batch_size=4)
@@ -240,10 +240,62 @@ def test_comfy_workflow_patching(tmp_path, backend):
     texts = [wf[n]["inputs"][k] for n, k in gen.node_map["positive"]]
     assert texts and all(t == "a cat behind a dog" for t in texts)
     assert [wf[n]["inputs"][k] for n, k in gen.node_map["seed"]][0] == 123
-    node, key = gen.node_map["batch"]
-    assert wf[node]["inputs"][key] == 4
+    if gen.node_map["batch"] is None:
+        assert gen.node_map["fixed_batch"] == 4 and len(gen.node_map["seed"]) == 4
+    else:
+        node, key = gen.node_map["batch"]
+        assert wf[node]["inputs"][key] == 4
     # the prompt must reach every CLIPTextEncode that feeds a positive input
     positives = {v["inputs"]["positive"][0] for v in wf.values() if "positive" in v["inputs"]}
     for nid in positives:
         if wf[nid]["class_type"] == "CLIPTextEncode":
             assert wf[nid]["inputs"]["text"] == "a cat behind a dog"
+
+
+def test_stale_incomplete_removed(tmp_path):
+    pipe, _, _ = make(tmp_path, max_iterations=1)
+    pipe.run(DESCS[:1])
+    out = tmp_path / "e"
+    export_samples(pipe.run_dir, DESCS, out, 2, 4)            # 2nd description not run yet
+    assert read_json(out / "incomplete.json") == [DESCS[1]]
+    pipe.run(DESCS)
+    export_samples(pipe.run_dir, DESCS, out, 2, 4)
+    assert not (out / "incomplete.json").exists()
+
+
+def test_split_run_matches_single_machine(tmp_path):
+    """Generation on one machine, phi_ans/phi_sco/phi_rea on another, sharing run_dir (e.g. Google Drive)."""
+    import shutil
+
+    full, _, _ = make(tmp_path / "full")
+    full.run(DESCS)
+
+    shared = tmp_path / "drive" / "outputs" / "vspr" / "run"
+    s = VSPRSettings(max_iterations=3, batch_size=4)
+    colab_gen = FakeGen(tmp_path / "colab" / "outputs" / "_image_cache" / "fake", 4)
+    colab = VSPRPipeline(FakeLLM(), colab_gen, RoleConfig("reasoner", {}), FakeJudge(), s, shared)
+    host_judge, host_llm = FakeJudge(), FakeLLM()
+    host = VSPRPipeline(host_llm, FakeGen(tmp_path / "unused", 4), RoleConfig("reasoner", {}), host_judge, s, shared)
+
+    passes = 0
+    while colab.remaining(DESCS, "generate") or host.remaining(DESCS, "inspect"):
+        colab.run_part(DESCS, "generate")
+        # the images reach the other machine under its own output root; the original paths do not exist there
+        src = tmp_path / "colab" / "outputs" / "_image_cache"
+        shutil.copytree(src, tmp_path / "drive" / "outputs" / "_image_cache", dirs_exist_ok=True)
+        shutil.rmtree(src)
+        host.run_part(DESCS, "inspect")
+        passes += 1
+        assert passes <= 5
+    assert colab.run_part(DESCS, "generate") == 0 and host.run_part(DESCS, "inspect") == 0
+    assert colab.judge.calls == 0 and host.gen.calls == 0              # each machine does only its part
+    assert host_judge.calls == len(DESCS) * 4 * 4 and host_llm.calls["rea"] == len(DESCS) * 3
+    assert colab.llm.calls["unload"] == 0                               # no Ollama on the T2I machine
+    for idx, d in enumerate(DESCS):
+        for i in range(1, 5):
+            a = read_json(full.round_dir(idx, d, i) / "score.json")["score"]
+            b = read_json(colab.round_dir(idx, d, i) / "score.json")["score"]
+            assert a == b
+            assert (read_json(full.round_dir(idx, d, i) / "images.json")["prompt"]
+                    == read_json(colab.round_dir(idx, d, i) / "images.json")["prompt"])
+    assert (shared / "settings.json").exists() and not (shared / "errors.json").exists()

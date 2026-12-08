@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import shutil
+import time
 import traceback
 from dataclasses import dataclass
 from pathlib import Path
@@ -91,6 +92,10 @@ class VSPRPipeline:
     def round_dir(self, idx: int, description: str, i: int) -> Path:
         return self.item_dir(idx, description) / f"round_{i}"
 
+    def local_image(self, path: str) -> str:
+        """An image path written by another machine (split runs): the same file under this output root."""
+        return local_path(path, self.run_dir.parent.parent)
+
     def prompt_for_round(self, idx: int, description: str, i: int) -> str | None:
         if i == 1:
             return description  # P_1 = D
@@ -107,17 +112,22 @@ class VSPRPipeline:
         for idx, desc in progress(items, name):
             try:
                 fn(idx, desc)
+                self.work = getattr(self, "work", 0) + 1  # finished items (split runs: progress check)
             except Exception as err:  # keep going; the item is retried on the next run
                 log.error("[%s] item %d (%s) failed: %s", name, idx, desc, err)
                 self.errors.append({"stage": name, "index": idx, "description": desc,
                                     "error": repr(err), "trace": traceback.format_exc(limit=3)})
 
     def _release_models(self) -> None:
+        if getattr(self, "part", None) == "generate":  # split run: no LLM on this machine
+            return
         self.llm.unload(self.reasoner.model)
         if self.judge is not None:
             self.judge.unload()
 
     def _release_generator(self) -> None:
+        if getattr(self, "part", None) == "inspect":  # split run: leave this machine's ComfyUI alone
+            return
         self.gen.release()
 
     # ------------------------------------------------------------- stages
@@ -151,7 +161,7 @@ class VSPRPipeline:
             if (rd / "judge.json").exists():
                 results = read_json(rd / "judge.json")["results"]
             else:
-                images = read_json(rd / "images.json")["images"]
+                images = [self.local_image(p) for p in read_json(rd / "images.json")["images"]]
                 results = judge_batch(self.judge, desc, images)
                 write_json(rd / "judge.json", {"model": self.judge.model, "results": results,
                                                "diagnose": [diagnose(desc, r) for r in results]})
@@ -179,6 +189,63 @@ class VSPRPipeline:
 
         self._run_stage(f"phi_rea round {i}", todo, fn, self._release_generator)
 
+    # ------------------------------------------------------------- split runs
+    def run_part(self, descriptions: list[str], part: str) -> int:
+        """One pass of a split run; returns the number of items processed (0 = nothing to do now).
+
+        part = "generate": G for every round whose prompt is known (T2I machine, e.g. Colab).
+        part = "inspect":  phi_ans + phi_sco + phi_rea for every round whose images exist (machine with
+                           the MLLM/LLM). Both machines share run_dir (e.g. a synced Google Drive folder),
+        alternate passes, and only write their own files: images.json vs judge/score/reasoning.json, and
+        errors_<part>.json / provenance_<part>.json instead of the shared run files.
+        """
+        if part not in ("generate", "inspect"):
+            raise ValueError(f"part must be generate or inspect, not {part!r}")
+        items = list(enumerate(descriptions))
+        self.errors, self.work, self.part = [], 0, part
+        if part == "inspect":
+            describe = getattr(self.llm, "describe", None)
+            models = [self.reasoner.model] + ([self.judge.model] if self.s.use_vqa else [])
+            if describe:
+                prov_path = self.run_dir / "provenance_inspect.json"
+                prov = read_json(prov_path) if prov_path.exists() else []
+                prov.append(describe(sorted(set(models))))
+                write_json(prov_path, prov)
+        elif not (self.run_dir / "settings.json").exists():
+            write_json(self.run_dir / "settings.json", {
+                **self.s.__dict__, "reasoner": self.reasoner.__dict__,
+                "mllm": self.judge.model if self.s.use_vqa else None,
+                "generator": getattr(self.gen, "name", "?"), "num_descriptions": len(descriptions),
+                "split": "generation and inspection on different machines"})
+        M = self.s.max_iterations
+        for i in range(1, M + 2):
+            if part == "generate":
+                self.stage_generate(items, i)
+            else:
+                if self.s.use_vqa:
+                    self.stage_judge(items, i)
+                if i <= M:
+                    self.stage_reason(items, i)
+        if self.errors:
+            prev = self.run_dir / f"errors_{part}.json"
+            old = read_json(prev) if prev.exists() else []
+            write_json(prev, old + [{**e, "time": time.strftime("%Y-%m-%d %H:%M:%S")} for e in self.errors])
+        self.part = None
+        return self.work
+
+    def remaining(self, descriptions: list[str], part: str) -> int:
+        """Rounds still missing for this part (generate: images.json; inspect: score.json / reasoning.json)."""
+        M, n = self.s.max_iterations, 0
+        for idx, d in enumerate(descriptions):
+            for i in range(1, M + 2):
+                rd = self.round_dir(idx, d, i)
+                if part == "generate":
+                    n += not (rd / "images.json").exists()
+                else:
+                    n += self.s.use_vqa and not (rd / "score.json").exists()
+                    n += i <= M and not (rd / "reasoning.json").exists()
+        return n
+
     # ------------------------------------------------------------- driver
     def run(self, descriptions: list[str]) -> dict:
         items = list(enumerate(descriptions))
@@ -203,8 +270,11 @@ class VSPRPipeline:
                 self.stage_judge(items, i)
             if i <= M:
                 self.stage_reason(items, i)
+        err = self.run_dir / "errors.json"
         if self.errors:
-            write_json(self.run_dir / "errors.json", self.errors)
+            write_json(err, self.errors)
+        elif err.exists():  # every earlier failure was redone in this run: keep the old list, renamed
+            err.rename(self.run_dir / f"errors_resolved_{time.strftime('%Y%m%d_%H%M%S')}.json")
         return summarize(self.run_dir, descriptions, M + 1, self.s.use_vqa)
 
 
@@ -256,6 +326,19 @@ def link_or_copy(src: str, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def local_path(path: str, output_root: str | Path) -> str:
+    """``path`` if it exists, else the same file under ``output_root`` (paths written on another machine,
+    e.g. /content/VSPR-main/VSPR/outputs/_image_cache/... from Colab)."""
+    if os.path.exists(path):
+        return path
+    norm = str(path).replace("\\", "/")
+    if "/outputs/" in norm:
+        cand = Path(output_root) / norm.split("/outputs/", 1)[1]
+        if cand.exists():
+            return str(cand)
+    return path
+
+
 def export_samples(
     run_dir: str | Path,
     descriptions: list[str],
@@ -284,11 +367,13 @@ def export_samples(
         sc = chosen["score"] or {}
         for b, img in enumerate(chosen["images"]):
             qid = idx * batch_size + b
-            link_or_copy(img, out_dir / "samples" / f"{desc}_{qid:06d}.png")
+            link_or_copy(local_path(img, Path(run_dir).parent.parent), out_dir / "samples" / f"{desc}_{qid:06d}.png")
             manifest.append({"question_id": qid, "description": desc, "prompt": chosen["prompt"],
                              "round": chosen["round"], "score": sc.get("score"),
                              "dms": sc.get("dms"), "ops": sc.get("ops")})
     write_json(out_dir / "manifest.json", manifest)
     if missing:
         write_json(out_dir / "incomplete.json", missing)
+    elif (out_dir / "incomplete.json").exists():  # left by an earlier, unfinished export
+        (out_dir / "incomplete.json").unlink()
     return {"images": len(manifest), "incomplete": len(missing)}

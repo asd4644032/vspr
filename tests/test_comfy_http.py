@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+import pytest
+
 from vspr.comfy import ComfyGenerator
 
 REPO = Path(__file__).resolve().parent.parent
@@ -135,3 +137,47 @@ def test_cascade_cfg_node():
     wf = gen.build_workflow("a cat", 1, cfg=6)
     assert wf["3"]["inputs"]["cfg"] == 6.0 and wf["33"]["inputs"]["cfg"] == 1.1  # stage B untouched
     assert gen._cfg(4) is None and gen._cfg(6) == 6.0
+
+
+@pytest.mark.parametrize("backend,steps,cfg", [("flux3klein", 16, 1.0), ("flux3klein_base", 50, 3.5)])
+def test_flux3klein_nodes(backend, steps, cfg):
+    gen = ComfyGenerator(backend=backend, workflow_path=REPO / "workflows" / f"{backend}.json", cache_dir=Path("."))
+    wf = gen.build_workflow("a cat behind a dog", 5, negative="dog")
+    assert wf["4"]["inputs"]["text"] == "a cat behind a dog" and wf["5"]["inputs"]["text"] == "dog"
+    assert wf["7"]["inputs"]["seed"] == 5 and wf["6"]["inputs"]["batch_size"] == 4
+    assert wf["7"]["inputs"]["steps"] == steps and wf["7"]["inputs"]["cfg"] == cfg
+    # no prompt upsampler: P reaches the text encoder unchanged
+    assert {v["class_type"] for v in wf.values()}.isdisjoint({"TextGenerate", "ComfySwitchNode"})
+    assert gen._cfg(cfg) is None
+
+
+@pytest.mark.parametrize("backend,loader", [("h3image", "UnetLoaderGGUF"), ("h3image_int8", "UNETLoader")])
+def test_h3image_nodes(backend, loader):
+    gen = ComfyGenerator(backend=backend, workflow_path=REPO / "workflows" / f"{backend}.json", cache_dir=Path("."))
+    wf = gen.build_workflow("a cat behind a dog", 5, negative="dog")
+    assert wf["1"]["class_type"] == loader
+    assert wf["4"]["class_type"] == "MiniMaxH3ImageConditioning" and wf["4"]["inputs"]["prompt"] == "a cat behind a dog"
+    assert (wf["4"]["inputs"]["width"], wf["4"]["inputs"]["height"]) == (1024, 1024)
+    assert wf["2"]["inputs"]["type"] == "minimax"
+    # no negative text anywhere (the model has none); the sampler's negative is a zeroed copy of the positive
+    assert "dog" not in json.dumps(wf).replace("a cat behind a dog", "")
+    assert wf["5"]["class_type"] == "ConditioningZeroOut" and wf["7"]["inputs"]["negative"] == ["5", 0]
+    # the DiT takes batch size 1: four samplers with seeds 5..8 on the same conditioning, joined in order
+    samplers = ["7", "10", "11", "12"]
+    assert [wf[n]["inputs"]["seed"] for n in samplers] == [5, 6, 7, 8]
+    for n in samplers:
+        i = wf[n]["inputs"]
+        assert wf[n]["class_type"] == "KSampler" and i["latent_image"] == ["4", 1] and i["positive"] == ["4", 0]
+        assert i["steps"] == 6 and i["cfg"] == 1.0 and (i["sampler_name"], i["scheduler"]) == ("euler", "simple")
+    order, node = [], wf["9"]["inputs"]["images"][0]
+    while wf[node]["class_type"] == "ImageBatch":
+        order.insert(0, wf[node]["inputs"]["image2"][0]); node = wf[node]["inputs"]["image1"][0]
+    order.insert(0, node)
+    assert [wf[d]["inputs"]["samples"][0] for d in order] == samplers
+    with pytest.raises(ValueError):
+        ComfyGenerator(backend=backend, workflow_path=REPO / "workflows" / f"{backend}.json", cache_dir=Path("."),
+                       batch_size=2).build_workflow("x", 1)
+    # no prompt expander: P reaches the text encoder unchanged
+    assert {v["class_type"] for v in wf.values()}.isdisjoint({"TextGenerate", "TextGenerateV2", "ComfySwitchNode",
+                                                              "StringReplace", "JsonExtractString"})
+    assert gen._cfg(1.0) is None

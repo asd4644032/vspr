@@ -28,7 +28,10 @@ from vspr.io_utils import read_json, write_json  # noqa: E402
 
 
 def method_dirs(root: Path, names: list[str] | None) -> list[Path]:
-    dirs = [d for d in sorted(root.iterdir()) if (d / "manifest.json").exists()]
+    # a folder with a DERIVED_FROM_ROUNDS marker is not scored: its images are copies of
+    # per-round exports (<method>_round<i>, --export-rounds) whose scores already exist
+    dirs = [d for d in sorted(root.iterdir())
+            if (d / "manifest.json").exists() and not (d / "DERIVED_FROM_ROUNDS").exists()]
     return [d for d in dirs if d.name in names] if names else dirs
 
 
@@ -123,7 +126,20 @@ def main() -> None:
         from vspr.eval.tifa import QAS_PATH, TIFAScore
 
         if QAS_PATH.exists():
-            jobs.append((TIFAScore, TIFAScore.keys))
+            # questions must exist for every description, otherwise TIFA.json would store None for the
+            # missing ones and a later run would not recompute them
+            from vspr.eval.tifa import load_qas
+
+            qas = load_qas()
+            descs = {r["description"] for m in methods for r in read_json(m / "manifest.json")}
+            # an empty list is fine (the generator produced no question: TIFA = None, excluded like
+            # wallet in Spatial); only descriptions absent from the file are missing
+            missing = sorted(d for d in descs if d not in qas)
+            if missing:
+                print(f"[TIFA] skipped: no questions for {len(missing)}/{len(descs)} descriptions "
+                      f"(e.g. {missing[0]!r}); run scripts/tifa_questions.py first")
+            else:
+                jobs.append((TIFAScore, TIFAScore.keys))
         else:
             print(f"[TIFA] skipped: {QAS_PATH} not found (run scripts/tifa_questions.py first)")
     if "AS" in args.metrics:

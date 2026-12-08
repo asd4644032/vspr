@@ -31,7 +31,7 @@ s_i   = a * DMS_i + (1 - a) * OPS_i                                # a = 0.5
 "VSPR iter *k*" is the best of rounds 1..*k*+1, so iter 1 (best of *P_1 = D* and *P_2*) is the
 *w/o iterative* ablation.
 
-**w/o VQA:** the images are not inspected at all, so there is no φ_sco; the output is the
+**w/o VQA (optional, not in the paper):** the images are not inspected at all, so there is no φ_sco; the output is the
 last round (*P_{M+1}*), and iter *k* is round *k*+1.
 
 The VQA results also drive φ_rea: the diagnosis of every image (failure types and a one-line
@@ -95,7 +95,7 @@ folders; the acc / q rows came from the pre-final code and are not part of this 
 
 * `vspr.dms_weight` is *a* (default 0.5).
 * `llm.mllm` is the judge (default `qwen2.5vl:7b`); it must return token log-probabilities.
-* `vspr.use_vqa: false` runs the *w/o VQA* ablation (no judge, last round).
+* `vspr.use_vqa: false` runs the optional *w/o VQA* variant (no judge, last round; not reported in the paper).
 * `scripts/validate_scorer.py` (metric mode) reports, per evaluation metric, the round picked by
   *s*, by DMS alone and by OPS alone, next to round 1, the last round and the oracle round
   (`run_vspr.py --export-rounds` first).
